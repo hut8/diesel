@@ -335,3 +335,156 @@ fn foreign_key_restrict_violation_detected() {
         .execute(connection)
         .unwrap();
 }
+
+#[diesel_test_helper::test]
+#[cfg(feature = "postgres")]
+// This is a false positive as there is a side effect of this collect (spawning threads)
+#[allow(clippy::needless_collect)]
+fn deadlock_errors_are_detected() {
+    use diesel::connection::SimpleConnection;
+    use diesel::result::DatabaseErrorKind::DeadlockDetected;
+    use diesel::result::Error::DatabaseError;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    let conn = &mut connection_without_transaction();
+
+    sql_query("DROP TABLE IF EXISTS deadlock_test;")
+        .execute(conn)
+        .unwrap();
+    sql_query(
+        r#"
+        CREATE TABLE deadlock_test (
+            id INTEGER PRIMARY KEY,
+            value INTEGER NOT NULL
+        )
+    "#,
+    )
+    .execute(conn)
+    .unwrap();
+
+    sql_query("INSERT INTO deadlock_test (id, value) VALUES (1, 10), (2, 20)")
+        .execute(conn)
+        .unwrap();
+
+    // Two threads lock rows in opposite order to provoke a deadlock.
+    let barrier = Arc::new(Barrier::new(2));
+    let threads = vec![(1, 2), (2, 1)]
+        .into_iter()
+        .map(|(first, second)| {
+            let barrier = barrier.clone();
+            thread::spawn(move || {
+                let conn = &mut connection_without_transaction();
+                conn.batch_execute("BEGIN").unwrap();
+
+                // Lock the first row
+                diesel::sql_query(format!(
+                    "UPDATE deadlock_test SET value = value + 1 WHERE id = {}",
+                    first
+                ))
+                .execute(conn)
+                .unwrap();
+
+                // Wait for both threads to hold their first lock
+                barrier.wait();
+
+                // Try to lock the second row — one thread will be deadlocked
+                let result = diesel::sql_query(format!(
+                    "UPDATE deadlock_test SET value = value + 1 WHERE id = {}",
+                    second
+                ))
+                .execute(conn);
+
+                let _ = conn.batch_execute("ROLLBACK");
+                result
+            })
+        })
+        .collect::<Vec<_>>();
+
+    let mut results = threads
+        .into_iter()
+        .map(|t| t.join().unwrap())
+        .collect::<Vec<_>>();
+
+    results.sort_by_key(|r| r.is_err());
+
+    assert_matches!(results[0], Ok(_));
+    assert_matches!(results[1], Err(DatabaseError(DeadlockDetected, _)));
+
+    sql_query("DROP TABLE deadlock_test").execute(conn).unwrap();
+}
+
+#[diesel_test_helper::test]
+#[cfg(feature = "sqlite")]
+fn sqlite_busy_errors_are_detected_as_deadlock() {
+    use diesel::connection::SimpleConnection;
+    use diesel::result::DatabaseErrorKind::DeadlockDetected;
+    use diesel::result::Error::DatabaseError;
+    use std::sync::{Arc, Barrier};
+    use std::thread;
+
+    // Use a temp file database so two connections can contend on it.
+    let dir = std::env::temp_dir();
+    let db_path = dir.join("diesel_deadlock_test.sqlite");
+    let db_url = db_path.to_str().unwrap().to_string();
+
+    // Set up the database
+    {
+        let conn = &mut diesel::SqliteConnection::establish(&db_url).unwrap();
+        conn.batch_execute("PRAGMA journal_mode = DELETE").unwrap();
+        conn.batch_execute(
+            "CREATE TABLE IF NOT EXISTS busy_test (id INTEGER PRIMARY KEY, value INTEGER NOT NULL)",
+        )
+        .unwrap();
+        conn.batch_execute("DELETE FROM busy_test").unwrap();
+        conn.batch_execute("INSERT INTO busy_test (id, value) VALUES (1, 10)")
+            .unwrap();
+    }
+
+    let barrier = Arc::new(Barrier::new(2));
+    let db_url_clone = db_url.clone();
+
+    // Thread 1: begin an exclusive transaction and hold it
+    let barrier1 = barrier.clone();
+    let t1 = thread::spawn(move || {
+        let conn = &mut diesel::SqliteConnection::establish(&db_url_clone).unwrap();
+        conn.batch_execute("PRAGMA busy_timeout = 0").unwrap();
+        conn.batch_execute("BEGIN EXCLUSIVE").unwrap();
+        diesel::sql_query("UPDATE busy_test SET value = value + 1")
+            .execute(conn)
+            .unwrap();
+
+        // Signal that we hold the lock
+        barrier1.wait();
+        // Wait for thread 2 to attempt its write
+        barrier1.wait();
+
+        conn.batch_execute("COMMIT").unwrap();
+    });
+
+    // Thread 2: try to write while thread 1 holds the exclusive lock
+    let barrier2 = barrier.clone();
+    let result = thread::spawn(move || {
+        let conn = &mut diesel::SqliteConnection::establish(&db_url).unwrap();
+        conn.batch_execute("PRAGMA busy_timeout = 0").unwrap();
+
+        // Wait for thread 1 to hold the lock
+        barrier2.wait();
+
+        let result = conn.batch_execute("BEGIN EXCLUSIVE");
+
+        // Let thread 1 finish
+        barrier2.wait();
+
+        result
+    })
+    .join()
+    .unwrap();
+
+    t1.join().unwrap();
+
+    assert_matches!(result, Err(DatabaseError(DeadlockDetected, _)));
+
+    // Cleanup
+    std::fs::remove_file(&db_path).ok();
+}
