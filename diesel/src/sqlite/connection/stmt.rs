@@ -231,6 +231,11 @@ fn last_error(raw_connection: *mut ffi::sqlite3) -> Error {
         }
         ffi::SQLITE_CONSTRAINT_NOTNULL => DatabaseErrorKind::NotNullViolation,
         ffi::SQLITE_CONSTRAINT_CHECK => DatabaseErrorKind::CheckViolation,
+        // SQLITE_BUSY and its extended error codes (SQLITE_BUSY_RECOVERY,
+        // SQLITE_BUSY_SNAPSHOT, SQLITE_BUSY_TIMEOUT) all share the same
+        // primary error code. We mask to the primary code (lower 8 bits)
+        // to catch all variants.
+        _ if error_code & 0xFF == ffi::SQLITE_BUSY => DatabaseErrorKind::DeadlockDetected,
         _ => DatabaseErrorKind::Unknown,
     };
     let error_information = Box::new(error_message);
