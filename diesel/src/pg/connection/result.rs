@@ -66,9 +66,7 @@ impl PgResult {
                         Some(error_codes::SERIALIZATION_FAILURE) => {
                             DatabaseErrorKind::SerializationFailure
                         }
-                        Some(error_codes::DEADLOCK_DETECTED) => {
-                            DatabaseErrorKind::DeadlockDetected
-                        }
+                        Some(error_codes::DEADLOCK_DETECTED) => DatabaseErrorKind::DeadlockDetected,
                         Some(error_codes::READ_ONLY_TRANSACTION) => {
                             DatabaseErrorKind::ReadOnlyTransaction
                         }
