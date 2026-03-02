@@ -148,6 +148,14 @@ pub enum DatabaseErrorKind {
     /// An exclusion constraint was violated.
     ExclusionViolation = 10,
 
+    /// A deadlock was detected and the current transaction was rolled back.
+    ///
+    /// Corresponds to PostgreSQL SQLSTATE code 40P01 and SQLite `SQLITE_BUSY`.
+    ///
+    /// When this error is returned, the current transaction has been rolled back
+    /// and should be retried.
+    DeadlockDetected = 11,
+
     /// The connection to the server was unexpectedly closed.
     ///
     /// This error is only detected for PostgreSQL and is emitted on a best-effort basis
